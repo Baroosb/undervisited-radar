@@ -1,180 +1,122 @@
-"""Undervisited Radar: rank the games likeliest to break out.
+import json, math, os, statistics
 
-Two models are fitted on the kit's twelve practice snapshots (which
-ship their outcomes): a logistic regression on the breakout label
-and a ridge regression on the log of the 30-day gain. Each eligible
-game (visits under 25,000) is scored by both, the two rankings are
-averaged, and the top of the averaged ranking is returned.
+MEANS = [4.712229, 4.445359, 0.123526, 0.179148, 0.089672, 1.081104, 0.409529, 2.800747, 0.147742, 0.052467, 13.89871, 3.572775, 0.143656, 0.246005, 8.060291, -0.001043, 0.000214]
+STDS = [1.546112, 1.429476, 0.204319, 0.414739, 0.537556, 1.931331, 0.173186, 2.470431, 0.287697, 0.029847, 7.748136, 1.581743, 0.35074, 0.255202, 1.31499, 0.01847, 0.004456]
+LOG_W = [0.453246, 0.26381, -0.046443, 0.076765, 0.007364, 0.086469, 0.670127, 0.133692, 0.095002, 0.316547, 0.206317, -0.306585, 0.208648, -0.116252, 0.087226, 0.43122, 0.213079]
+LOG_B = -4.294898
+RIDGE_W = [8.00947, 1.962182, -0.479602, -0.578469, -0.520329, -0.291769, 0.489064, 0.50572, -0.312866, 0.547409, 0.073758, 0.072858, -0.157106, 0.518291, -0.025457, 0.015403, 0.144131, 0.070075]
 
-The week itself is read first: the median daily-visits trend of the
-established games (25,000+ visits) is the platform drift. In the
-practice data a drift under -0.016 only ever occurs in weeks where
-nothing breaks out, so those weeks get an empty list; quieter weeks
-get fewer picks than viral ones, because every wrong pick dilutes
-the score.
-"""
-import json
-import math
-import os
-
-LOGIT_W = [0.2501, 0.1792, -0.059, 0.1257, 0.0261, 0.4054, -0.0999,
-           0.0472, 0.2165, 0.1505, -0.1624, -0.0817, 0.2411, 0.0603,
-           0.0552, 0.023, 0.023, 0.2559, 0.1751, 0.1684]
-LOGIT_B = -3.8417
-RIDGE_W = [0.7384, -0.0066, -0.6145, -0.0724, -0.3941, 0.5499,
-           -0.0858, 0.5952, 0.0645, 0.045, -0.0733, -0.0831, 0.765,
-           0.0412, 0.1015, 0.5366, -0.0229, 0.1673, 0.0598, 0.0012]
-RIDGE_YM = 8.0095
-RIDGE_SIGMA = 0.7314
-MU = [4.7122, 4.6248, 0.1235, 0.1369, 0.0534, 0.4095, 2.114, 0.1477,
-      0.0525, 0.6949, 3.6517, 0.246, -3.3336, 0.0651, 0.0834, 0.1652,
-      0.1323, -0.0195, 0.0045, 0.3523]
-SD = [1.5461, 1.5022, 0.2043, 0.2979, 0.3134, 0.1732, 2.7017, 0.2877,
-      0.0298, 0.3874, 1.4809, 0.2552, 1.579, 0.1316, 0.1662, 0.3713,
-      0.3044, 0.3694, 0.0891, 0.3413]
-
-
-def slope_of(ys):
-    n = len(ys)
+def slope(vals):
+    n = len(vals)
+    if n < 2:
+        return 0.0
     mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    sxy = 0.0
-    sxx = 0.0
-    for x, y in enumerate(ys):
-        sxy += (x - mx) * (y - my)
-        sxx += (x - mx) ** 2
-    return sxy / sxx if sxx else 0.0
+    my = sum(vals) / n
+    den = sum((x - mx) ** 2 for x in range(n))
+    if den == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in enumerate(vals)) / den
 
-
-def med(a):
-    a = sorted(a)
-    return a[len(a) // 2] if a else 0.0
-
-
-def week_ctx(games):
-    big = []
-    small = []
+def drift_of(games):
+    vals = []
     for g in games:
-        s = slope_of([math.log1p(v) for v in g['daily_visits']])
-        if g['visits'] >= 25000:
-            big.append(s)
-        else:
-            small.append(s)
-    t0 = sum(sum(g['daily_visits'][:3]) for g in games)
-    t1 = sum(sum(g['daily_visits'][-3:]) for g in games)
-    return med(big), med(small), t1 / max(1, t0)
+        if (g.get("visits", 0) or 0) >= 25000:
+            dv = g.get("daily_visits", [])
+            if len(dv) >= 2:
+                vals.append(slope([math.log1p(float(x)) for x in dv]))
+    return statistics.median(vals) if vals else 0.0
 
-
-def feats(g, ctx):
-    dv = g['daily_visits']
+def game_features(g, drift):
+    dv = [float(x) for x in g.get("daily_visits", [])] or [0.0]
     n = len(dv)
-    ys = [math.log1p(v) for v in dv]
-    s14 = slope_of(ys)
-    k = min(7, n)
-    s7 = slope_of(ys[-k:])
-    s_first = slope_of(ys[:k])
-    last3 = sum(dv[-3:]) / 3.0
-    last7 = sum(dv[-k:]) / float(k)
-    mx_d = max(dv)
-    lead0 = 0
-    for v in dv:
-        if v == 0:
-            lead0 += 1
+    logs = [math.log1p(x) for x in dv]
+    mean_all = sum(dv) / n
+    recent = dv[-3:] if n >= 3 else dv
+    mean_recent = sum(recent) / len(recent)
+    s_full = slope(logs)
+    last = logs[-7:] if n >= 7 else logs
+    s_last = slope(last)
+    half = max(1, n // 2)
+    s_first = slope(logs[:half]) if half >= 2 else 0.0
+    s_second = slope(logs[half:]) if n - half >= 2 else s_full
+    curv = s_second - s_first
+    mean_first = sum(dv[:half]) / half if half else mean_all
+    mean_second = sum(dv[half:]) / (n - half) if n > half else mean_all
+    ratio = math.log((mean_second + 1.0) / (mean_first + 1.0))
+    up = sum(1 for i in range(1, n) if dv[i] > dv[i - 1]) / (n - 1) if n >= 2 else 0.0
+    spike = max(dv) / (mean_all + 1.0) if dv else 0.0
+    lead = 0
+    for x in dv:
+        if x == 0:
+            lead += 1
         else:
             break
-    up = sum(1 for i in range(1, n) if dv[i] > dv[i - 1]) / (n - 1)
-    fav_r = g.get('favorites', 0) / max(1, g['visits'])
-    sess = g.get('avg_session_min', 0.0)
-    age = g.get('days_since_release', 1)
-    need_day = (100000 - g['visits']) / 30.0
-    drift = ctx[0]
-    s14c = max(-0.3, min(0.8, s14))
-    young = 1.0 if age <= 7 else 0.0
+    visits = float(g.get("visits", 0) or 0)
+    fav = float(g.get("favorites", 0) or 0)
+    age = float(g.get("days_since_release", 1) or 1)
     return [
-        math.log1p(last3),
-        math.log1p(last7),
-        s14c,
-        max(-0.3, min(0.8, s7)),
-        max(-0.6, min(0.6, s7 - s_first)),
-        up,
-        (mx_d + 1) / (last3 + 1),
-        lead0 / float(n),
-        fav_r,
-        sess / 20.0,
-        math.log1p(age),
-        g['visits'] / 25000.0,
-        math.log((last3 + 1) / need_day),
-        s14c * fav_r * 10,
-        s14c * sess / 20.0,
-        young,
-        young * math.log1p(last3) / 7.0,
-        drift * 20,
-        drift * 20 * s14c,
-        ctx[2] - 1.0,
+        math.log1p(mean_recent), math.log1p(mean_all), s_full, s_last, curv,
+        ratio, up, spike, lead / n, fav / visits if visits > 0 else 0.0,
+        float(g.get("avg_session_min", 0) or 0), math.log(max(1.0, age)),
+        1.0 if age <= 5 else 0.0, visits / 25000.0, math.log1p(visits),
+        drift, drift * s_full,
     ]
 
-
-def ranknorm(vals):
-    order = sorted(range(len(vals)), key=lambda i: vals[i])
-    out = [0.0] * len(vals)
-    for rank, i in enumerate(order):
-        out[i] = rank / max(1, len(vals) - 1)
+def rank_norm(scores):
+    if len(scores) <= 1:
+        return [1.0] * len(scores)
+    order = sorted(range(len(scores)), key=lambda i: scores[i])
+    out = [0.0] * len(scores)
+    for rank, idx in enumerate(order):
+        out[idx] = rank / (len(scores) - 1)
     return out
 
-
-def predict(games):
-    ctx = week_ctx(games)
-    drift = ctx[0]
+def rank_games(games):
+    drift = drift_of(games)
     if drift < -0.016:
         return []
-    elig = [g for g in games if g['visits'] < 25000]
+    elig = [g for g in games if (g.get("visits", 0) or 0) < 25000]
     if not elig:
         return []
-    lp = []
-    rz = []
+    ls, rs = [], []
     for g in elig:
-        x = feats(g, ctx)
-        xn = [(x[d] - MU[d]) / SD[d] for d in range(len(x))]
-        z = LOGIT_B + sum(w * v for w, v in zip(LOGIT_W, xn))
-        lp.append(1 / (1 + math.exp(-max(-30.0, min(30.0, z)))))
-        pred = RIDGE_YM + sum(w * v for w, v in zip(RIDGE_W, xn))
-        rz.append((pred - math.log(100000 - g['visits'])) / RIDGE_SIGMA)
-    ln_ = ranknorm(lp)
-    rn = ranknorm(rz)
-    ens = [0.5 * a + 0.5 * b for a, b in zip(ln_, rn)]
+        x = game_features(g, drift)
+        sx = [(x[i] - MEANS[i]) / STDS[i] for i in range(len(x))]
+        ls.append(LOG_B + sum(w * v for w, v in zip(LOG_W, sx)))
+        rs.append(RIDGE_W[0] + sum(RIDGE_W[j + 1] * sx[j] for j in range(len(sx))))
+    ln = rank_norm(ls)
+    rn = rank_norm(rs)
+    ens = [0.5 * a + 0.5 * b for a, b in zip(ln, rn)]
     order = sorted(range(len(elig)), key=lambda i: -ens[i])
     if drift < -0.002:
-        kmax = 4
-    elif drift < 0.015:
-        kmax = 7
+        k = 4
+    elif drift < 0.012:
+        k = 7
     else:
-        kmax = 10
-    # trim the tail: a pick whose ensemble score falls far below the
-    # top pick's is likelier to dilute the score than to add to it
-    top = ens[order[0]]
-    picks = []
-    for i in order[:kmax]:
-        if picks and ens[i] < top - 0.30:
-            break
-        picks.append(elig[i]['id'])
-    return picks
-
+        k = 10
+    return [elig[i]["id"] for i in order[:k]]
 
 def main():
-    in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
-    out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+    inp_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if not name.endswith('.in'):
+    try:
+        names = sorted(os.listdir(inp_dir))
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".in"):
             continue
-        with open(os.path.join(in_dir, name), encoding='utf-8') as fh:
-            snap = json.load(fh)
-        picks = predict(snap['games'])
-        out_path = os.path.join(out_dir, name[:-3] + '.out')
-        with open(out_path, 'w', encoding='utf-8') as fh:
-            json.dump({'ranked': picks}, fh)
-            fh.write('\n')
+        try:
+            with open(os.path.join(inp_dir, name), encoding="utf-8-sig") as f:
+                snap = json.load(f)
+        except Exception:
+            continue
+        ranked = rank_games(snap.get("games", []))
+        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"ranked": ranked}, f)
+            f.write("\n")
 
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
